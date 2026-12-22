@@ -3,7 +3,11 @@
 2~20명 참여 가능한 사다리 타기 추첨 웹앱. 이름과 항목을 입력해 사다리를 그리고,
 **한 사람만 골라서 결과를 확인**하거나 전체를 한꺼번에 발표할 수 있습니다.
 
-배포: https://ladder-roulette.vercel.app
+![사다리 타기](https://img.shields.io/badge/version-1.0.0-blue)
+![GitHub](https://img.shields.io/badge/license-MIT-green)
+[![Vercel](https://img.shields.io/badge/deployed_on-Vercel-black?logo=vercel)](https://ladder-roulette.vercel.app)
+
+**🔗 바로가기**: [https://ladder-roulette.vercel.app](https://ladder-roulette.vercel.app)
 
 라이선스 / 제작자는 문서 맨 아래.
 
