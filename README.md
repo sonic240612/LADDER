@@ -4,7 +4,7 @@
 **한 사람만 골라서 결과를 확인**하거나 전체를 한꺼번에 발표할 수 있습니다.
 
 ![사다리 타기](https://img.shields.io/badge/version-1.0.0-blue)
-![GitHub](https://img.shields.io/badge/license-MIT-green)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![Vercel](https://img.shields.io/badge/deployed_on-Vercel-black?logo=vercel)](https://ladder-roulette.vercel.app)
 
 **🔗 바로가기**: [https://ladder-roulette.vercel.app](https://ladder-roulette.vercel.app)
@@ -90,7 +90,7 @@ LADDER/
 - **Author**: Sonic ([sonic240612@gmail.com](mailto:sonic240612@gmail.com))
 - **GitHub**: [https://github.com/sonic240612/LADDER](https://github.com/sonic240612/LADDER)
 
-## MIT License
+## [MIT License](./LICENSE)
 
 MIT License
 
