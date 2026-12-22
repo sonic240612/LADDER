@@ -1,461 +1,788 @@
-const UI = {
-  decreaseBtn: document.getElementById('decreaseBtn'),
-  increaseBtn: document.getElementById('increaseBtn'),
-  playerCountDisplay: document.getElementById('playerCountDisplay'),
-  inputPairsContainer: document.getElementById('inputPairsContainer'),
-  topLabelsContainer: document.getElementById('topLabelsContainer'),
-  bottomLabelsContainer: document.getElementById('bottomLabelsContainer'),
-  shuffleBtn: document.getElementById('shuffleBtn'),
-  startBtn: document.getElementById('startBtn'),
-  resetBtn: document.getElementById('resetBtn'),
-  canvas: document.getElementById('ladderCanvas'),
-  ctx: document.getElementById('ladderCanvas').getContext('2d'),
-  modalOverlay: document.getElementById('resultModal'),
-  resultsList: document.getElementById('resultsList'),
-  closeModalBtn: document.getElementById('closeModalBtn'),
-  confirmModal: document.getElementById('confirmModal'),
-  cancelResetBtn: document.getElementById('cancelResetBtn'),
-  confirmResetBtn: document.getElementById('confirmResetBtn'),
+/* ══════════════════════════════════════════════════════════════
+   사다리 추첨 — engine + Liquid Glass UI wiring
+   ══════════════════════════════════════════════════════════════ */
+
+const $ = (id) => document.getElementById(id);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeInOut = (t) => (t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+
+const REDUCED = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const CFG = {
+  minPlayers: 2,
+  maxPlayers: 20,
+  rows: 16,
+  maxBridgesPerCol: 4,
 };
 
-let playerCount = 4;
-let ladderData = { verticalLines: [], horizontalBridges: [] };
-let isPlaying = false;
-let animationFrameId = null;
-let savedPlayers = [];
-let savedPrizes = [];
+/* ── state ─────────────────────────────────────────────────── */
 
-// Vibrant colors for each player's path
-const PATH_COLORS = [
-  '#ef4444', '#f97316', '#f59e0b', '#84cc16', '#22c55e', '#10b981',
-  '#06b6d4', '#0ea5e9', '#3b82f6', '#6366f1', '#8b5cf6', '#d946ef',
-  '#ec4899', '#f43f5e', '#ff3333', '#33ff33', '#3333ff', '#ffff33', '#33ffff', '#ff33ff'
-];
+const state = {
+  count: 6,
+  names: [],
+  prizes: [],
+  bridges: [],
+  selection: null,          // { kind: 'player' | 'prize', index }
+  hover: null,              // { kind, index }
+  revealed: new Map(),      // playerIndex -> prizeIndex (owner of that slot)
+  running: false,
+  pending: false,           // a single trace is still walking
+};
 
-function init() {
-  bindEvents();
-  resizeCanvas();
-  window.addEventListener('resize', () => {
-    resizeCanvas();
-    if (!isPlaying && ladderData.verticalLines.length > 0) drawLadder();
-  });
-  // Auto setup on initial load
-  setupLadder();
-}
+const canvas = $('ladderCanvas');
+const ctx = canvas.getContext('2d');
 
-function bindEvents() {
-  UI.decreaseBtn.addEventListener('click', () => updateCount(-1));
-  UI.increaseBtn.addEventListener('click', () => updateCount(1));
-  UI.shuffleBtn.addEventListener('click', shuffleLadder);
-  UI.startBtn.addEventListener('click', startLadderGame);
-  
-  // Custom reset confirmation flow
-  UI.resetBtn.addEventListener('click', () => {
-    if (isPlaying) return;
-    UI.confirmModal.style.display = 'flex';
-    setTimeout(() => { UI.confirmModal.classList.add('show'); }, 10);
-  });
-  
-  UI.cancelResetBtn.addEventListener('click', () => {
-    UI.confirmModal.classList.remove('show');
-    setTimeout(() => { UI.confirmModal.style.display = 'none'; }, 300);
-  });
-  
-  UI.confirmResetBtn.addEventListener('click', () => {
-    UI.confirmModal.classList.remove('show');
-    setTimeout(() => { UI.confirmModal.style.display = 'none'; }, 300);
-    confirmReset();
-  });
+let topChips = [], bottomChips = [];
+let nameInputs = [], prizeInputs = [];
+let geom = null;
+let anim = null;            // { kind:'one'|'all', t0, dur, stagger }
+let bridgeBornAt = 0;
+let raf = null;
 
-  UI.closeModalBtn.addEventListener('click', () => {
-    UI.modalOverlay.classList.remove('show');
-    setTimeout(() => { UI.modalOverlay.style.display = 'none'; }, 300);
-  });
-}
+/* ── color ─────────────────────────────────────────────────── */
 
-function updateCount(change) {
-  let count = parseInt(UI.playerCountDisplay.innerText) + change;
-  if (count < 2) count = 2;
-  if (count > 20) count = 20;
-  UI.playerCountDisplay.innerText = count;
-  playerCount = count;
-  setupLadder(); // 즉시 적용
-}
+// Pastel tones: same hue wheel (golden angle, so neighbours differ),
+// soft saturation — light pastel for dots/UI, a deeper pastel for canvas
+// traces and text so each player is still clearly distinguishable.
+const pastel = (i, lightness) => `hsl(${((i * 137.508) % 360).toFixed(2)} 52% ${lightness}%)`;
+const colorFor = (i) => pastel(i, 68);
+const traceColorFor = (i) => pastel(i, 58);
 
-// Preserve state of inputs
-function saveInputs() {
-  const pInputs = UI.inputPairsContainer.querySelectorAll('.player-input');
-  const prInputs = UI.inputPairsContainer.querySelectorAll('.prize-input');
-  
-  // Only save if there are inputs generated
-  if (pInputs.length > 0) {
-    savedPlayers = Array.from(pInputs).map(input => input.value);
-    savedPrizes = Array.from(prInputs).map(input => input.value);
-  }
-}
+/* ── labels ────────────────────────────────────────────────── */
 
-// Ensure saved array has length of playerCount
-function padSavedArrays() {
-  while (savedPlayers.length < playerCount) savedPlayers.push('');
-  while (savedPrizes.length < playerCount) savedPrizes.push('');
-  // truncate if count decreased
-  if (savedPlayers.length > playerCount) {
-    savedPlayers = savedPlayers.slice(0, playerCount);
-    savedPrizes = savedPrizes.slice(0, playerCount);
-  }
-}
+const playerName = (i) => (state.names[i] || '').trim() || `참가자 ${i + 1}`;
+const prizeName = (j) => (state.prizes[j] || '').trim() || `당첨 ${j + 1}`;
 
-function setupLadder() {
-  saveInputs(); // Save before recreating
-  padSavedArrays();
-  
-  UI.inputPairsContainer.innerHTML = '';
-  UI.topLabelsContainer.innerHTML = '';
-  UI.bottomLabelsContainer.innerHTML = '';
-  
-  for (let i = 0; i < playerCount; i++) {
-    const color = PATH_COLORS[i % PATH_COLORS.length];
-    
-    // Create Row for Input Pairs on Left Panel
-    const row = document.createElement('div');
-    row.className = 'input-pair-row';
-    
-    const indexCircle = document.createElement('div');
-    indexCircle.className = 'input-pair-index';
-    indexCircle.style.borderColor = color;
-    indexCircle.style.color = color;
-    indexCircle.innerText = i + 1;
-    
-    const inputsWrapper = document.createElement('div');
-    inputsWrapper.className = 'input-pair-inputs';
-    
-    const pInput = document.createElement('input');
-    pInput.type = 'text';
-    pInput.className = 'player-input';
-    pInput.placeholder = `참가자 ${i + 1}`;
-    pInput.value = savedPlayers[i] || '';
-    
-    const prInput = document.createElement('input');
-    prInput.type = 'text';
-    prInput.className = 'prize-input';
-    prInput.placeholder = `항목 ${i + 1}`;
-    prInput.value = savedPrizes[i] || '';
-    
-    pInput.tabIndex = i + 1;                    // 이름 순서: 1 ~ N
-    prInput.tabIndex = playerCount + i + 1;     // 항목 순서: N+1 ~ 2N
+/* ── ladder generation ─────────────────────────────────────── */
 
-    inputsWrapper.appendChild(pInput);
-    inputsWrapper.appendChild(prInput);
-    
-    row.appendChild(indexCircle);
-    row.appendChild(inputsWrapper);
-    
-    UI.inputPairsContainer.appendChild(row);
-    
-    // Create Top Visual Label on Right Panel
-    const topLabel = document.createElement('div');
-    topLabel.className = 'label-item';
-    topLabel.innerText = savedPlayers[i] || `참가자 ${i + 1}`;
-    topLabel.style.borderColor = color;
-    UI.topLabelsContainer.appendChild(topLabel);
-    
-    // Create Bottom Visual Label on Right Panel
-    const bottomLabel = document.createElement('div');
-    bottomLabel.className = 'label-item';
-    bottomLabel.innerText = savedPrizes[i] || `항목 ${i + 1}`;
-    bottomLabel.style.borderColor = color;
-    UI.bottomLabelsContainer.appendChild(bottomLabel);
-  }
-  
-  // Re-attach listeners to save state and update labels dynamically on type
-  UI.inputPairsContainer.querySelectorAll('.player-input').forEach((input, index) => {
-    input.addEventListener('input', (e) => {
-      saveInputs();
-      const label = UI.topLabelsContainer.children[index];
-      if (label) {
-        label.innerText = e.target.value || `참가자 ${index + 1}`;
-      }
-    });
-  });
-  
-  UI.inputPairsContainer.querySelectorAll('.prize-input').forEach((input, index) => {
-    input.addEventListener('input', (e) => {
-      saveInputs();
-      const label = UI.bottomLabelsContainer.children[index];
-      if (label) {
-        label.innerText = e.target.value || `항목 ${index + 1}`;
-      }
-    });
-  });
-  
-  generateLadderData();
-  drawLadder();
-}
+function generateLadder() {
+  const cols = state.count;
+  const rows = CFG.rows;
+  const spans = cols - 1;
+  const maxPerCol = CFG.maxBridgesPerCol;
+  const perCol = new Array(spans).fill(0);
+  const bridges = [];
 
-function shuffleLadder() {
-  if (isPlaying) return;
-  if (UI.inputPairsContainer.children.length === 0) {
-    setupLadder();
-  } else {
-    generateLadderData();
-    drawLadder();
-  }
-}
-
-function confirmReset() {
-  savedPlayers = [];
-  savedPrizes = [];
-  UI.inputPairsContainer.innerHTML = '';
-  UI.topLabelsContainer.innerHTML = '';
-  UI.bottomLabelsContainer.innerHTML = '';
-  setupLadder(); // this will generate empty inputs again
-}
-
-function resizeCanvas() {
-  const container = UI.canvas.parentElement;
-  const dpr = window.devicePixelRatio || 1;
-  const rect = container.getBoundingClientRect();
-  
-  UI.canvas.width = rect.width * dpr;
-  UI.canvas.height = rect.height * dpr;
-  UI.ctx.scale(dpr, dpr);
-  UI.canvas.style.width = `${rect.width}px`;
-  UI.canvas.style.height = `${rect.height}px`;
-}
-
-function generateLadderData() {
-  const cols = playerCount;
-  const rows = Math.max(8, cols * 2); 
-  ladderData.verticalLines = Array.from({length: cols}, (_, i) => i);
-  ladderData.horizontalBridges = [];
-  
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < cols - 1; col++) {
-      // Create bridge with chance, preventing adjacent bridges on same row
-      if (Math.random() < 0.45) {
-        if (!ladderData.horizontalBridges.some(b => b.row === row && (b.col === col - 1 || b.col === col))) {
-          ladderData.horizontalBridges.push({ row, col });
-        }
+  // row-major placement: two rungs may never touch the same pair of rails on one row,
+  // otherwise the walk is no longer a bijection.
+  for (let r = 0; r < rows; r++) {
+    const taken = new Set();
+    const order = Array.from({ length: spans }, (_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    for (const c of order) {
+      if (perCol[c] >= maxPerCol) continue;
+      if (taken.has(c) || taken.has(c - 1) || taken.has(c + 1)) continue;
+      if (Math.random() < 0.44) {
+        bridges.push({ c, r });
+        taken.add(c);
+        perCol[c]++;
       }
     }
   }
-}
 
-function getDrawParams() {
-  const rect = UI.canvas.parentElement.getBoundingClientRect();
-  const width = rect.width;
-  const height = rect.height;
-  const paddingX = width / (playerCount * 2);
-  const gapX = (width - paddingX * 2) / (playerCount - 1 || 1);
-  const rows = Math.max(8, playerCount * 2);
-  const paddingY = 40;
-  const gapY = (height - paddingY * 2) / (rows + 1);
-  
-  return { width, height, paddingX, gapX, gapY, paddingY, rows };
-}
-
-function ctxClear() {
-  const rect = UI.canvas.parentElement.getBoundingClientRect();
-  UI.ctx.clearRect(0, 0, rect.width, rect.height);
-}
-
-function updateLabelPositions() {
-  const { paddingX, gapX } = getDrawParams();
-  const topLabels = UI.topLabelsContainer.children;
-  const bottomLabels = UI.bottomLabelsContainer.children;
-  
-  for (let i = 0; i < playerCount; i++) {
-    const x = paddingX + i * gapX;
-    if (topLabels[i]) {
-      topLabels[i].style.left = `${x}px`;
+  // guarantee at least one crossing incident to every column (either side)
+  const incident = (b, c) => b.c === c || b.c + 1 === c;
+  const clashes = (b, c) => b.c === c || b.c + 1 === c || b.c === c + 1;
+  for (let c = 0; c < spans; c++) {
+    if (bridges.some((b) => incident(b, c))) continue;
+    const free = [];
+    for (let r = 0; r < rows; r++) {
+      if (!bridges.some((b) => b.r === r && clashes(b, c))) free.push(r);
     }
-    if (bottomLabels[i]) {
-      bottomLabels[i].style.left = `${x}px`;
+    if (free.length) {
+      bridges.push({ c, r: free[Math.floor(Math.random() * free.length)] });
+      perCol[c]++;
     }
   }
+
+  bridges.sort((a, b) => (a.r - b.r) || (a.c - b.c));
+  state.bridges = bridges;
+  bridgeBornAt = performance.now();
+  state.revealed.clear();
+  state.selection = null;
 }
 
-function drawLadder() {
-  if (!ladderData.verticalLines.length) return;
-  const { height, paddingX, gapX, gapY, paddingY, rows } = getDrawParams();
-  const ctx = UI.ctx;
-  
-  ctxClear();
-  
-  // Base style
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-  ctx.lineWidth = 6;
+function bridgeRow(list, r, c) {
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i];
+    if (b.r === r && (b.c === c || b.c + 1 === c)) return b;
+  }
+  return null;
+}
+
+/** Trace a walker through the ladder. dir 'down' = name → item, 'up' = item → name. */
+function traceLogical(startCol, dir = 'down') {
+  const rows = CFG.rows;
+  // 'down': start at the top rail, walk rows 0..rows-1.
+  // 'up': start at the bottom rail (rows-1) and walk the REAL bridges
+  // in reverse row order — never mirror the rows, or the drawn path
+  // becomes a phantom ladder at flipped heights.
+  const fromTop = dir !== 'up';
+  const nodes = [{ c: startCol, r: fromTop ? 0 : rows - 1 }];
+  let c = startCol;
+  for (let k = 0; k < rows; k++) {
+    const r = fromTop ? k : rows - 1 - k;
+    const at = bridgeRow(state.bridges, r, c);
+    if (at) {
+      const nc = at.c === c ? at.c + 1 : at.c;
+      nodes.push({ c, r }, { c: nc, r });
+      c = nc;
+    }
+  }
+  // end exactly on the far rail, not one gap beyond it
+  nodes.push({ c, r: fromTop ? rows - 1 : 0 });
+
+  const deduped = [];
+  for (const n of nodes) {
+    const prev = deduped[deduped.length - 1];
+    if (!prev || prev.c !== n.c || prev.r !== n.r) deduped.push(n);
+  }
+  return { nodes, endCol: c };
+}
+
+/** who owns each bottom slot (prizeIndex -> playerIndex) for the current ladder */
+function ownerOfSlot(slot) {
+  for (let i = 0; i < state.count; i++) {
+    if (traceLogical(i, 'down').endCol === slot) return i;
+  }
+  return -1;
+}
+
+/* ── geometry ──────────────────────────────────────────────── */
+
+function sizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const cols = state.count;
+  const rows = CFG.rows;
+  const padX = Math.min(48, Math.max(24, w * 0.035));
+  geom = {
+    w, h, cols, rows,
+    padX,
+    gapX: (w - padX * 2) / (cols - 1),
+    padY: 24,
+    gapY: (h - 48) / (rows - 1),
+  };
+  positionLabels();
+}
+
+const xAt = (c) => geom.padX + c * geom.gapX;
+const yAt = (r) => geom.padY + r * geom.gapY;
+const toPoints = (nodes) => nodes.map((n) => ({ x: xAt(n.c), y: yAt(n.r) }));
+
+function positionLabels() {
+  if (!geom) return;
+  const fits = geom.gapX >= 88;
+  const maxW = fits ? Math.min(180, Math.max(46, geom.gapX - 8)) : 190;
+  const font = state.count > 14 ? '.66rem' : state.count > 10 ? '.71rem' : '.78rem';
+  [...topChips, ...bottomChips].forEach((chip, idx) => {
+    const isTop = idx < topChips.length;
+    const i = isTop ? idx : idx - topChips.length;
+    chip.dataset.compact = String(!fits);
+    chip.style.left = `${xAt(i)}px`;
+    chip.style.maxWidth = `${maxW}px`;
+    chip.style.fontSize = font;
+    // a compact capsule unfolds only as far as the board allows
+    const room = Math.min(xAt(i), geom.w - xAt(i));
+    chip.style.setProperty('--expand-w', `${Math.max(72, Math.min(190, room * 2 - 6))}px`);
+    chip.setAttribute('aria-label', isTop
+      ? `참가자 ${i + 1}: ${playerName(i)}`
+      : `항목 ${i + 1}: ${prizeName(i)}`);
+  });
+}
+
+/* ── drawing ───────────────────────────────────────────────── */
+
+function introAlpha(index) {
+  if (REDUCED) return 1;
+  const t = (performance.now() - bridgeBornAt - index * 7) / 300;
+  return clamp(easeOut(clamp(t, 0, 1)), 0, 1);
+}
+
+function tube(points, color, width, alpha) {
+  if (points.length < 2 || alpha <= 0) return;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
-  
-  // Draw vertical lines
-  for (let i = 0; i < playerCount; i++) {
-    ctx.beginPath();
-    ctx.moveTo(paddingX + i * gapX, paddingY);
-    ctx.lineTo(paddingX + i * gapX, height - paddingY);
-    ctx.stroke();
-  }
-  
-  // Draw horizontal bridges
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.3)';
-  ladderData.horizontalBridges.forEach(bridge => {
-    const x = paddingX + bridge.col * gapX;
-    const y = paddingY + (bridge.row + 1) * gapY;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + gapX, y);
-    ctx.stroke();
-  });
-  
-  // Position labels in sync with lines
-  updateLabelPositions();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.stroke();
 }
 
-function tracePath(startCol) {
-  const { rows } = getDrawParams();
-  let path = [];
-  let currentCol = startCol;
-  
-  path.push({ col: currentCol, row: -1 }); // Top
-  
-  for (let r = 0; r < rows; r++) {
-    const leftBridge = ladderData.horizontalBridges.find(b => b.row === r && b.col === currentCol - 1);
-    const rightBridge = ladderData.horizontalBridges.find(b => b.row === r && b.col === currentCol);
-    
-    path.push({ col: currentCol, row: r }); 
-    
-    if (leftBridge) {
-      currentCol -= 1;
-      path.push({ col: currentCol, row: r, isBridge: true });
-    } else if (rightBridge) {
-      currentCol += 1;
-      path.push({ col: currentCol, row: r, isBridge: true });
-    }
+function drawSkeleton(ts) {
+  const dark = document.documentElement.dataset.theme === 'dark';
+  const { cols, rows, padY, gapY } = geom;
+  const top = padY, bottom = padY + (rows - 1) * gapY;
+
+  // rails — one crisp stroke, no halo/glow
+  for (let c = 0; c < cols; c++) {
+    const hot = state.hover && state.hover.index === c && state.hover.activeRail;
+    const pts = [{ x: xAt(c), y: top }, { x: xAt(c), y: bottom }];
+    tube(pts, hot ? 'rgba(157,184,214,.85)' : dark ? 'rgba(255,255,255,.45)' : 'rgba(31,31,31,.45)', hot ? 2.6 : 2, 1);
   }
-  
-  path.push({ col: currentCol, row: rows }); // Bottom
-  return path;
-}
 
-function startLadderGame() {
-  if (isPlaying || UI.inputPairsContainer.children.length === 0) return;
-  isPlaying = true;
-  saveInputs();
-  
-  const allPaths = [];
-  for (let i = 0; i < playerCount; i++) {
-    allPaths.push(tracePath(i));
-  }
-  
-  animatePaths(allPaths);
-}
-
-function animatePaths(paths) {
-  const { height, paddingX, gapX, gapY, paddingY } = getDrawParams();
-  let progress = 0; 
-  let currentSegment = 0;
-  const maxSegments = paths[0].length - 1;
-  const speed = 0.45; // Animation speed
-
-  function render() {
-    drawLadder(); 
-    const ctx = UI.ctx;
-    ctx.lineWidth = 8;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    
-    for (let i = 0; i < paths.length; i++) {
-      ctx.strokeStyle = PATH_COLORS[i % PATH_COLORS.length];
-      const path = paths[i];
+  // rungs with a staggered materialise
+  const sorted = state.bridges;
+  for (let i = 0; i < sorted.length; i++) {
+    const b = sorted[i];
+    const a = introAlpha(i);
+    if (a <= 0) continue;
+    const y = yAt(b.r);
+    const x1 = xAt(b.c), x2 = xAt(b.c + 1);
+    const inset = (1 - a) * (x2 - x1) * 0.35;
+    const pts = [{ x: x1 + inset, y }, { x: x2 - inset, y }];
+    const hotRung = state.hover && state.hover.activeRail && (state.hover.index === b.c || state.hover.index === b.c + 1);
+    tube(pts, hotRung ? 'rgba(157,184,214,.9)' : dark ? 'rgba(255,255,255,.55)' : 'rgba(31,31,31,.55)', 2.2, a);
+    ctx.globalAlpha = a;
+    for (const p of pts) {
       ctx.beginPath();
-      
-      let startX = paddingX + path[0].col * gapX;
-      ctx.moveTo(startX, paddingY);
-      
-      for (let s = 0; s <= currentSegment; s++) {
-        if (s >= path.length - 1) break;
-        const p1 = path[s];
-        const p2 = path[s + 1];
-        
-        let x1 = paddingX + p1.col * gapX;
-        let y1 = p1.row === -1 ? paddingY : paddingY + (p1.row + 1) * gapY;
-        let x2 = paddingX + p2.col * gapX;
-        let y2 = p2.row === paths[0][paths[0].length-1].row ? height - paddingY : paddingY + (p2.row + 1) * gapY;
-        
-        if (s < currentSegment) {
-          ctx.lineTo(x2, y2);
-        } else {
-          // interpolate
-          let curX = x1 + (x2 - x1) * progress;
-          let curY = y1 + (y2 - y1) * progress;
-          ctx.lineTo(curX, curY);
-        }
-      }
-      
-      // Neon glow
-      ctx.shadowBlur = 15;
-      ctx.shadowColor = PATH_COLORS[i % PATH_COLORS.length];
-      ctx.stroke();
-      ctx.shadowBlur = 0; // reset
+      ctx.arc(p.x, p.y, 2.4, 0, Math.PI * 2);
+      ctx.fillStyle = dark ? 'rgba(255,255,255,.40)' : 'rgba(31,31,31,.35)';
+      ctx.fill();
     }
-    
-    progress += speed;
-    if (progress >= 1) {
-      progress = 0;
-      currentSegment++;
-    }
-    
-    if (currentSegment < maxSegments) {
-      animationFrameId = requestAnimationFrame(render);
-    } else {
-      isPlaying = false;
-      showResults(paths);
-    }
+    ctx.globalAlpha = 1;
   }
-  
-  render();
+  ctx.globalAlpha = 1;
 }
 
-function showResults(paths) {
-  UI.resultsList.innerHTML = '';
-  
-  const players = Array.from(UI.inputPairsContainer.querySelectorAll('.player-input')).map((input, i) => input.value || `참가자 ${i + 1}`);
-  const prizes = Array.from(UI.inputPairsContainer.querySelectorAll('.prize-input')).map((input, i) => input.value || `항목 ${i + 1}`);
-  
-  // 열 수 계산: 5명마다 1열 추가
-  const totalPlayers = paths.length;
-  const cols = Math.ceil(totalPlayers / 5);
-  const rowsInGrid = Math.min(totalPlayers, 5);
+function subPath(points, frac) {
+  const target = pathLength(points) * clamp(frac, 0, 1);
+  const out = [points[0]];
+  let acc = 0;
+  let head = points[0];
+  for (let i = 1; i < points.length; i++) {
+    const d = Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    if (acc + d <= target) {
+      out.push(points[i]);
+      acc += d;
+      head = points[i];
+    } else {
+      const t = d === 0 ? 0 : (target - acc) / d;
+      head = { x: lerp(points[i - 1].x, points[i].x, t), y: lerp(points[i - 1].y, points[i].y, t) };
+      out.push(head);
+      break;
+    }
+  }
+  return { out, head, done: frac >= 1 };
+}
 
-  // grid-template-rows를 실제 행 수에 맞게 설정
-  UI.resultsList.style.gridTemplateRows = `repeat(${rowsInGrid}, auto)`;
+function pathLength(points) {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) total += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+  return total;
+}
 
-  // 모달 너비를 열 수에 따라 동적으로 조정
-  const modalEl = UI.modalOverlay.querySelector('.modal');
-  const baseWidth = 420;
-  const colWidth = 260;
-  modalEl.style.width = `${baseWidth + (cols - 1) * colWidth}px`;
-  modalEl.style.maxWidth = '95vw';
+function paintTrace(points, color, frac, alpha, showHead) {
+  if (frac <= 0) return;
+  const { out, head } = subPath(points, frac);
+  // one crisp stroke only — no layered halo, no shadow glow
+  tube(out, color, 3.5, alpha);
 
-  paths.forEach((path, i) => {
-    const endCol = path[path.length - 1].col;
-    const player = players[i];
-    const prize = prizes[endCol];
-    
-    const div = document.createElement('div');
-    div.className = 'result-item';
-    div.innerHTML = `
-      <span class="result-player" style="color: ${PATH_COLORS[i % PATH_COLORS.length]}">${player}</span>
-      <span class="result-arrow">✨</span>
-      <span class="result-prize">${prize}</span>
-    `;
-    UI.resultsList.appendChild(div);
+  if (!head) return;
+  // landing / travelling bead — flat solid dot
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.beginPath();
+  ctx.arc(head.x, head.y, 5, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(head.x, head.y - 1, 2, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,.92)';
+  ctx.fill();
+  ctx.restore();
+}
+
+function fracFor(index, ts) {
+  if (!anim) return 1;
+  if (anim.kind === 'all') {
+    const start = anim.t0 + index * anim.stagger;
+    return clamp((ts - start) / anim.dur, 0, 1);
+  }
+  return anim.index === index ? clamp((ts - anim.t0) / anim.dur, 0, 1) : 0;
+}
+
+function draw(ts) {
+  if (!geom) return;
+  ctx.clearRect(0, 0, geom.w, geom.h);
+  drawSkeleton(ts);
+
+  const sel = state.selection;
+
+  // previously revealed paths, kept as faint trails (also while a new trace runs)
+  for (const [playerIdx] of state.revealed) {
+    if (sel && sel.kind === 'player' && sel.index === playerIdx) continue;
+    const pts = toPoints(traceLogical(playerIdx, 'down').nodes);
+    paintTrace(pts, traceColorFor(playerIdx), 1, 0.14, false);
+  }
+
+  if (anim && anim.kind === 'all') {
+    for (let i = 0; i < state.count; i++) {
+      const f = easeInOut(fracFor(i, ts));
+      const pts = toPoints(traceLogical(i, 'down').nodes);
+      paintTrace(pts, traceColorFor(i), f, 1, f < 1 || i === state.count - 1);
+    }
+  } else if (anim && anim.kind === 'one') {
+    const f = easeInOut(clamp((ts - anim.t0) / anim.dur, 0, 1));
+    const pts = tracePointsFor(sel);
+    paintTrace(pts, traceColor(sel), f, 1, true);
+  } else if (sel) {
+    const pts = tracePointsFor(sel);
+    paintTrace(pts, traceColor(sel), 1, 1, true);
+  }
+
+  ctx.globalAlpha = 1;
+}
+
+function traceColor(sel) {
+  if (sel.kind === 'prize') return traceColorFor(Math.max(ownerOfSlot(sel.index), 0));
+  return traceColorFor(sel.index);
+}
+
+function tracePointsFor(sel) {
+  const dir = sel.kind === 'player' ? 'down' : 'up';
+  return toPoints(traceLogical(sel.index, dir).nodes);
+}
+
+/* ── animation loop ────────────────────────────────────────── */
+
+function requestFrame() {
+  if (raf === null) raf = requestAnimationFrame(frame);
+}
+
+function animTotalDur(a) {
+  return a.kind === 'all' ? a.dur + (state.count - 1) * a.stagger : a.dur;
+}
+
+function frame(ts) {
+  raf = null;
+  draw(ts);
+  let pending = false;
+  if (anim) {
+    const p = (ts - anim.t0) / animTotalDur(anim);
+    if (p >= 1) { settleAnim(); } else { pending = true; }
+  }
+  if (performance.now() - bridgeBornAt < 900) pending = true;
+  if (pending) requestFrame();
+}
+
+function settleAnim() {
+  const finished = anim;
+  anim = null;
+  state.running = false;
+  if (finished.kind === 'one') {
+    state.pending = false;
+    commitReveal(state.selection);
+  } else {
+    for (let i = 0; i < state.count; i++) state.revealed.set(i, traceLogical(i, 'down').endCol);
+    syncRevealed();
+    showResults();
+  }
+  requestFrame();
+}
+
+function commitReveal(sel) {
+  if (!sel) return;
+  if (sel.kind === 'player') state.revealed.set(sel.index, traceLogical(sel.index, 'down').endCol);
+  else state.revealed.set(ownerOfSlot(sel.index), sel.index);
+  syncRevealed();
+}
+
+/* ── selection ─────────────────────────────────────────────── */
+
+function select(kind, index) {
+  const same = state.selection && state.selection.kind === kind && state.selection.index === index;
+  if (same) { clearSelection(); return; }
+
+  state.pending = true;
+  state.selection = { kind, index };
+  syncChips();
+  updateReadout();
+  anim = {
+    kind: 'one',
+    index,
+    t0: performance.now(),
+    dur: REDUCED ? 1 : 900,
+  };
+  requestFrame();
+}
+
+function clearSelection() {
+  state.selection = null;
+  state.pending = false;
+  anim = null;
+  state.running = false;
+  syncChips();
+  updateReadout();
+  requestFrame();
+}
+
+function runAll() {
+  if (state.running) return;
+  state.running = true;
+  state.pending = false;
+  state.selection = null;
+  syncChips();
+  updateReadout();
+  anim = { kind: 'all', t0: performance.now(), dur: REDUCED ? 1 : 1150, stagger: REDUCED ? 0 : 110 };
+  requestFrame();
+}
+
+/* ── DOM: rail inputs ──────────────────────────────────────── */
+
+function buildRail() {
+  const box = $('inputPairsContainer');
+  box.innerHTML = '';
+  nameInputs = [];
+  prizeInputs = [];
+
+  for (let i = 0; i < state.count; i++) {
+    const row = document.createElement('div');
+    row.className = 'pair';
+    row.style.animationDelay = `${Math.min(i * 35, 400)}ms`;
+
+    const nameField = document.createElement('label');
+    nameField.className = 'field';
+    nameField.dataset.pair = i;
+    const swatch = document.createElement('span');
+    swatch.className = 'swatch';
+    swatch.style.color = colorFor(i);
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.value = state.names[i] ?? '';
+    nameInput.placeholder = `참가자 ${i + 1}`;
+    nameInput.maxLength = 18;
+    nameInput.setAttribute('aria-label', `${i + 1}번 참가자 이름`);
+    nameField.append(swatch, nameInput);
+
+    const prizeField = document.createElement('label');
+    prizeField.className = 'field';
+    const prizeInput = document.createElement('input');
+    prizeInput.type = 'text';
+    prizeInput.value = state.prizes[i] ?? '';
+    prizeInput.placeholder = `당첨 ${i + 1}`;
+    prizeInput.maxLength = 18;
+    prizeInput.setAttribute('aria-label', `${i + 1}번 결과 항목`);
+    prizeField.append(prizeInput);
+
+    row.append(nameField, prizeField);
+    box.appendChild(row);
+
+    nameInputs.push(nameInput);
+    prizeInputs.push(prizeInput);
+
+    nameInput.addEventListener('input', () => { state.names[i] = nameInput.value; refreshLabels(); });
+    prizeInput.addEventListener('input', () => { state.prizes[i] = prizeInput.value; refreshLabels(); });
+    nameInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runAll(); } });
+    prizeInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runAll(); } });
+
+    // the colour bead doubles as a "trace this person" control
+    swatch.setAttribute('role', 'button');
+    swatch.setAttribute('tabindex', '0');
+    swatch.title = '이 참가자만 추적';
+    const act = (e) => { e.preventDefault(); select('player', i); };
+    swatch.addEventListener('click', act);
+    swatch.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); act(e); } });
+
+    nameField.addEventListener('mouseenter', () => { state.hover = { kind: 'player', index: i, activeRail: true }; requestFrame(); });
+    nameField.addEventListener('mouseleave', () => { state.hover = null; requestFrame(); });
+  }
+}
+
+/* ── DOM: board chips ──────────────────────────────────────── */
+
+function makeChip(kind, i) {
+  const chip = document.createElement('button');
+  chip.type = 'button';
+  chip.className = 'chip';
+  chip.dataset.kind = kind;
+  chip.dataset.index = String(i);
+  chip.style.setProperty('--chip', colorFor(i));
+
+  const dot = document.createElement('span');
+  dot.className = 'dot';
+  const num = document.createElement('span');
+  num.className = 'num';
+  num.textContent = String(i + 1);
+  const txt = document.createElement('span');
+  txt.className = 'txt';
+  chip.append(dot, num, txt);
+  chip.addEventListener('click', () => select(kind, i));
+  chip.addEventListener('mouseenter', () => { state.hover = { kind, index: i, activeRail: true }; requestFrame(); });
+  chip.addEventListener('mouseleave', () => { state.hover = null; requestFrame(); });
+  return chip;
+}
+
+function buildChips() {
+  const top = $('topLabelsContainer');
+  const bottom = $('bottomLabelsContainer');
+  top.innerHTML = '';
+  bottom.innerHTML = '';
+  topChips = [];
+  bottomChips = [];
+
+  for (let i = 0; i < state.count; i++) {
+    const chip = makeChip('player', i);
+    top.appendChild(chip);
+    topChips.push(chip);
+  }
+  for (let j = 0; j < state.count; j++) {
+    const chip = makeChip('prize', j);
+    bottom.appendChild(chip);
+    bottomChips.push(chip);
+  }
+  refreshLabels();
+  syncChips();
+  positionLabels();
+}
+
+function refreshLabels() {
+  topChips.forEach((chip, i) => { chip.querySelector('.txt').textContent = playerName(i); });
+  bottomChips.forEach((chip, j) => { chip.querySelector('.txt').textContent = prizeName(j); });
+  positionLabels();
+  updateReadout();
+}
+
+function syncChips() {
+  const sel = state.selection;
+  const ownerOf = new Map(); // prizeIndex -> playerIndex
+  for (const [p, q] of state.revealed) ownerOf.set(q, p);
+
+  topChips.forEach((chip, i) => {
+    chip.setAttribute('aria-pressed', String(!!sel && sel.kind === 'player' && sel.index === i));
+    chip.classList.toggle('revealed', state.revealed.has(i));
+    chip.title = state.revealed.has(i)
+      ? `${playerName(i)} → ${prizeName(state.revealed.get(i))}`
+      : ' 눌러서 결과 확인';
   });
-  
-  UI.modalOverlay.style.display = 'flex';
-  setTimeout(() => {
-    UI.modalOverlay.classList.add('show');
-  }, 10);
+  bottomChips.forEach((chip, j) => {
+    const owner = ownerOf.get(j);
+    chip.setAttribute('aria-pressed', String(!!sel && sel.kind === 'prize' && sel.index === j));
+    chip.classList.toggle('revealed', owner !== undefined);
+    if (owner !== undefined) chip.style.setProperty('--chip', colorFor(owner));
+    else chip.style.setProperty('--chip', colorFor(j));
+  });
+
+  nameInputs.forEach((inp, i) => {
+    const field = inp.parentElement;
+    field.classList.toggle('revealed', state.revealed.has(i));
+    field.classList.toggle('active', !!sel && sel.kind === 'player' && sel.index === i);
+  });
+}
+
+function syncRevealed() { syncChips(); updateReadout(); }
+
+/* ── DOM: readout ──────────────────────────────────────────── */
+
+function updateReadout() {
+  const idle = $('readoutIdle');
+  const live = $('readoutLive');
+  const sel = state.selection;
+
+  const prog = $('readoutProgress');
+  prog.textContent = `${state.revealed.size} / ${state.count} 확인`;
+  prog.hidden = state.revealed.size === 0;
+
+  if (!sel) {
+    live.hidden = true;
+    idle.hidden = false;
+    return;
+  }
+
+  let name, result, kindLabel, hue;
+  if (state.pending) {
+    result = '…';
+  }
+  if (sel.kind === 'player') {
+    kindLabel = '참가자';
+    name = playerName(sel.index);
+    if (!state.pending) result = prizeName(state.revealed.has(sel.index) ? state.revealed.get(sel.index) : traceLogical(sel.index, 'down').endCol);
+    hue = traceColorFor(sel.index);
+  } else {
+    kindLabel = '항목';
+    name = prizeName(sel.index);
+    if (!state.pending) {
+      const owner = ownerOfSlot(sel.index);
+      result = owner >= 0 ? playerName(owner) : '—';
+      hue = traceColorFor(Math.max(owner, 0));
+    } else {
+      const owner = ownerOfSlot(sel.index);
+      hue = traceColorFor(owner >= 0 ? owner : sel.index);
+    }
+  }
+
+  $('readoutResult').classList.toggle('pending', !!state.pending);
+
+  $('readoutKind').textContent = kindLabel;
+  $('readoutName').textContent = name;
+  $('readoutResult').textContent = result;
+  const box = $('readout');
+  box.style.setProperty('--chip', hue);
+
+  idle.hidden = true;
+  live.hidden = false;
+}
+
+/* ── DOM: modals ───────────────────────────────────────────── */
+
+let lastFocus = null;
+
+function openModal(node) {
+  if (!(lastFocus && lastFocus.closest && lastFocus.closest('.scrim.show')))
+    lastFocus = document.activeElement;
+  node.classList.add('show');
+  const focusTarget = node.querySelector('.btn-primary, .btn-danger, button');
+  if (focusTarget) focusTarget.focus();
+}
+
+function closeModal(node) {
+  node.classList.remove('show');
+  if (lastFocus && lastFocus.focus) lastFocus.focus();
+}
+
+function showResults() {
+  const list = $('resultsList');
+  list.innerHTML = '';
+  for (let i = 0; i < state.count; i++) {
+    const q = traceLogical(i, 'down').endCol;
+    const row = document.createElement('div');
+    row.className = 'result-row';
+    row.style.setProperty('--c', colorFor(i));
+    row.style.animationDelay = `${Math.min(i * 45, 600)}ms`;
+    row.innerHTML = `
+      <span class="who"></span>
+      <svg class="arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h14M13 7l5 5-5 5"/></svg>
+      <span class="what"></span>`;
+    row.querySelector('.who').textContent = playerName(i);
+    row.querySelector('.what').textContent = prizeName(q);
+    row.addEventListener('click', () => { closeModal($('resultModal')); select('player', i); });
+    list.appendChild(row);
+  }
+  updateReadout();
+  openModal($('resultModal'));
+}
+
+/* ── count control ─────────────────────────────────────────── */
+
+function applyCount() {
+  anim = null;
+  state.running = false;
+  state.pending = false;
+  state.selection = null;
+  state.names.length = state.count;
+  state.prizes.length = state.count;
+  const shown = $('playerCountDisplay');
+  shown.textContent = String(state.count);
+  shown.classList.remove('pop');
+  void shown.offsetWidth;
+  shown.classList.add('pop');
+  $('decreaseBtn').disabled = state.count <= CFG.minPlayers;
+  $('increaseBtn').disabled = state.count >= CFG.maxPlayers;
+  generateLadder();
+  buildRail();
+  buildChips();
+  sizeCanvas();
+  updateReadout();
+  requestFrame();
+}
+
+function setCount(next) {
+  const count = clamp(next, CFG.minPlayers, CFG.maxPlayers);
+  if (count === state.count) return;
+  state.count = count;
+  applyCount();
+}
+
+/* ── reset ─────────────────────────────────────────────────── */
+
+function resetAll() {
+  state.names = [];
+  state.prizes = [];
+  state.count = 6;
+  applyCount();
+}
+
+/* ── theme ─────────────────────────────────────────────────── */
+
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const btn = $('themeToggleBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(theme === 'dark'));
+    btn.setAttribute('aria-label', theme === 'dark' ? '라이트 모드 전환' : '다크 모드 전환');
+    btn.title = btn.getAttribute('aria-label');
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', theme === 'dark' ? '#111417' : '#f8f9fa');
+  try { localStorage.setItem('ladder-theme', theme); } catch (e) { /* private mode */ }
+  requestFrame(); // redraw skeleton with theme-appropriate rail colours
+}
+
+/* ── init ──────────────────────────────────────────────────── */
+
+function init() {
+  setTheme(document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+  $('playerCountDisplay').textContent = String(state.count);
+  $('decreaseBtn').disabled = state.count <= CFG.minPlayers;
+  $('increaseBtn').disabled = state.count >= CFG.maxPlayers;
+  $('decreaseBtn').addEventListener('click', () => setCount(state.count - 1));
+  $('increaseBtn').addEventListener('click', () => setCount(state.count + 1));
+  $('shuffleBtn').addEventListener('click', () => {
+    clearSelection();
+    generateLadder();
+    buildChips();
+    updateReadout();
+    requestFrame();
+  });
+  $('startBtn').addEventListener('click', runAll);
+  $('resetBtn').addEventListener('click', () => openModal($('confirmModal')));
+  $('cancelResetBtn').addEventListener('click', () => closeModal($('confirmModal')));
+  $('confirmResetBtn').addEventListener('click', () => { closeModal($('confirmModal')); resetAll(); });
+  $('closeModalBtn').addEventListener('click', () => closeModal($('resultModal')));
+  $('readoutClear').addEventListener('click', clearSelection);
+  $('themeToggleBtn').addEventListener('click', () => {
+    setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  });
+
+  document.querySelectorAll('.scrim').forEach((scrim) => {
+    scrim.addEventListener('click', (e) => { if (e.target === scrim) closeModal(scrim); });
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      const open = document.querySelector('.scrim.show');
+      if (open) closeModal(open);
+      else if (state.selection) clearSelection();
+    }
+    if (e.key === 'Enter' && !(e.target.closest && e.target.closest('input, button, [role="button"]')) && !document.querySelector('.scrim.show')) runAll();
+  });
+
+  const wrap = canvas.parentElement;
+  if ('ResizeObserver' in window) {
+    new ResizeObserver(() => { sizeCanvas(); requestFrame(); }).observe(wrap);
+  } else {
+    window.addEventListener('resize', () => { sizeCanvas(); requestFrame(); });
+  }
+
+  generateLadder();
+  buildRail();
+  buildChips();
+  sizeCanvas();
+  updateReadout();
+  requestFrame();
 }
 
 document.addEventListener('DOMContentLoaded', init);
