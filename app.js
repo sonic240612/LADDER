@@ -466,6 +466,8 @@ function buildRail() {
     nameInput.placeholder = `참가자 ${i + 1}`;
     nameInput.maxLength = 18;
     nameInput.setAttribute('aria-label', `${i + 1}번 참가자 이름`);
+    // Tab order: all names first (1..N), then all prizes (N+1..2N)
+    nameInput.tabIndex = i + 1;
     nameField.append(swatch, nameInput);
 
     const prizeField = document.createElement('label');
@@ -476,6 +478,7 @@ function buildRail() {
     prizeInput.placeholder = `당첨 ${i + 1}`;
     prizeInput.maxLength = 18;
     prizeInput.setAttribute('aria-label', `${i + 1}번 결과 항목`);
+    prizeInput.tabIndex = state.count + i + 1;
     prizeField.append(prizeInput);
 
     row.append(nameField, prizeField);
@@ -491,7 +494,7 @@ function buildRail() {
 
     // the colour bead doubles as a "trace this person" control
     swatch.setAttribute('role', 'button');
-    swatch.setAttribute('tabindex', '0');
+    swatch.setAttribute('tabindex', '-1'); // click only, keep Tab on the inputs
     swatch.title = '이 참가자만 추적';
     const act = (e) => { e.preventDefault(); select('player', i); };
     swatch.addEventListener('click', act);
