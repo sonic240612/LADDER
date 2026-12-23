@@ -48,9 +48,14 @@
 
 ```
 LADDER/
-├── index.html   # 구조 · 모달
-├── style.css    # Material 3 토큰/컴포넌트/레이아웃
-└── app.js       # 상태 · 사다리 로직 · 캔버스 렌더링
+├── index.html        # 구조 · 모달
+├── style.css         # Material 3 토큰/컴포넌트/레이아웃
+├── ladder-config.js  # 상수 · 튜닝 값 · 순수 헬퍼 (의존 없음)
+├── ladder-state.js   # 공유 상태 (단일 출처)
+├── ladder-model.js   # 사다리 생성 · 경로 계산 (config + state만 의존)
+├── ladder-geometry.js# 캔버스 크기 · 칩 배치 (model 의존)
+├── ladder-render.js  # 레일/경로 렌더링 · 애니메이션 루프 (geometry 의존)
+└── ladder-ui.js      # 입력 · 칩 · 판독창 · 모달 · 초기화 (전체 의존)
 ```
 
 외부 의존성 없음(설치·빌드 불필요). 정적 파일이라 브라우저에서 바로 열거나 정적 호스팅으로 배포합니다.
